@@ -2,7 +2,7 @@ import { existsSync, readFileSync, writeFileSync, mkdirSync } from "fs";
 import { dirname, join } from "path";
 import { execSync } from "child_process";
 import { homedir } from "os";
-import { getBaseDir, resolveMemoryDir, resolveSignalDir, graphContextFile } from "../../src/adapters/paths";
+import { getBaseDir, graphSourceDirs, resolveSignalDir, graphContextFile } from "../../src/adapters/paths";
 import { readGraph } from "../../src/graph/builder";
 import { buildIndexFromDir } from "../../src/graph/bm25";
 import {
@@ -138,9 +138,10 @@ async function doRefresh(args: string[]): Promise<void> {
     console.log(`  Fallback: last resort defaults → [${domains.join(", ")}]`);
   }
 
-  const memoryDir = resolveMemoryDir();
   const signalDir = resolveSignalDir();
-  const index = buildIndexFromDir(memoryDir);
+  // Same directories the graph was built from — an index over fewer of them
+  // leaves promoted rules lexically unreachable (#258).
+  const index = buildIndexFromDir(graphSourceDirs());
 
   const searchText = inputText || domains.join(" ");
 
