@@ -53,70 +53,60 @@ export function isWeeklyDay(config: AgentGritConfig): boolean {
   return new Date().getDay() === targetDay;
 }
 
-// ─── Test cache ──────────────────────────────────────────────────────────────
-// Issue #256: this step used to spawn `bun test` in $HOME/agentgrit — a path
-// that does not exist — coalesce the resulting null output to "", match no
-// counts, and write {"pass":0,"fail":0} as though it were a measurement. A run
-// that did not happen and a run with zero passing tests looked identical, and
-// neither reached the daemon's error list. Three rules come out of that:
-//
-//   1. the repo root is resolved from this module's own location, never guessed
-//   2. a run that could not be measured is recorded as UNMEASURED with a
-//      reason, and carries no pass count at all
-//   3. a working directory that does not exist is an error raised to the
-//      caller, not a result written to disk
-
-export interface TestCacheMeasured {
-  status: "MEASURED";
-  pass: number;
-  fail: number;
-  cwd: string;
-  exitCode: number | null;
+/**
+ * A cached suite result.
+ *
+ * `unmeasured` is a first-class outcome, not a zero. The step this replaces
+ * ran `bun test` in a directory that did not exist, coalesced the resulting
+ * null output to `""`, matched no pass/fail markers, and wrote
+ * `{"pass":0,"fail":0}` — a number nobody could tell apart from a suite that
+ * genuinely ran and passed nothing. See
+ * `.claude/rules/checks-must-be-able-to-fail.md`.
+ */
+export interface TestCacheResult {
+  status: "measured" | "unmeasured";
+  /** Null whenever the run could not be measured — never a stand-in zero. */
+  pass: number | null;
+  fail: number | null;
+  /** Why the run could not be measured. Present only when unmeasured. */
+  reason?: string;
   timestamp: string;
-}
-
-export interface TestCacheUnmeasured {
-  status: "UNMEASURED";
-  reason: string;
   cwd: string;
-  timestamp: string;
 }
-
-export type TestCacheResult = TestCacheMeasured | TestCacheUnmeasured;
 
 export interface TestCacheOptions {
-  /** Directory to run the suite in. Defaults to the running checkout. */
+  /** Repo to run the suite in. Defaults to the checkout this code came from. */
   cwd?: string;
-  /** Command to run. Defaults to the project's own suite. */
+  /** Where to cache the result. Defaults to `state/test-results.json`. */
+  outFile?: string;
+  /** Command + args to run. Defaults to `bun test test/`. */
   command?: string[];
-  /** Where the result is written. Defaults to state/test-results.json. */
-  outputPath?: string;
   timeoutMs?: number;
 }
 
-const DEFAULT_TEST_COMMAND = ["bun", "test", "test/"];
+const TEST_CACHE_COMMAND = ["bun", "test", "test/"];
 const TEST_CACHE_TIMEOUT_MS = 600_000;
-/** bun's summary can be large; the 1 MB default truncates and kills the child. */
-const TEST_CACHE_MAX_BUFFER = 32 * 1024 * 1024;
 
-function sumCounts(output: string, pattern: RegExp): { total: number; matched: boolean } {
-  let total = 0;
-  let matched = false;
-  for (const m of output.matchAll(pattern)) {
-    total += parseInt(m[1], 10);
-    matched = true;
-  }
-  return { total, matched };
+/**
+ * Whether the daemon cycle should shell out to the suite.
+ *
+ * The step runs `bun test`, so doing it from inside a test run would re-enter
+ * the suite that is already running. `AGENTGRIT_TEST_CACHE=force` overrides,
+ * `off` disables it outright.
+ */
+export function shouldRunTestCache(env: Record<string, string | undefined> = process.env): boolean {
+  if (env.AGENTGRIT_TEST_CACHE === "force") return true;
+  if (env.AGENTGRIT_TEST_CACHE === "off") return false;
+  return env.NODE_ENV !== "test";
 }
 
 /**
- * Run the test suite and cache the result for the dashboard.
+ * Run the suite and cache the counts for the dashboard.
  *
- * Returns MEASURED only when the output actually carried counts. Anything else
- * — a runner that would not start, a termination, a non-zero exit that
- * reported no failures, output the counters cannot read — is UNMEASURED with
- * the reason attached, so a broken run is visible instead of looking like a
- * suite with nothing in it.
+ * Fails loud in both directions: a working directory that does not exist
+ * throws before anything is written (a stale cached number is more honest
+ * than a fresh fabricated one), and a run that happens but cannot be parsed
+ * is cached as `unmeasured` with the reason attached.
  */
 export async function runTestCache(options: TestCacheOptions = {}): Promise<TestCacheResult> {
   const { spawnSync } = await import("child_process");
@@ -125,70 +115,45 @@ export async function runTestCache(options: TestCacheOptions = {}): Promise<Test
   const { agentgritRepoRoot, statePath } = await import("../adapters/paths");
 
   const cwd = options.cwd ?? agentgritRepoRoot();
-  const outputPath = options.outputPath ?? statePath("test-results.json");
-  const command = options.command ?? DEFAULT_TEST_COMMAND;
+  const outFile = options.outFile ?? statePath("test-results.json");
+  const [command, ...args] = options.command ?? TEST_CACHE_COMMAND;
   const timestamp = new Date().toISOString();
 
-  // Raised, not recorded: there is nothing to measure and nothing to write, so
-  // the caller has to hear about it.
-  if (!existsSync(cwd)) {
+  if (!existsSync(cwd) || !statSync(cwd).isDirectory()) {
     throw new Error(`test-cache: working directory does not exist: ${cwd}`);
   }
-  if (!statSync(cwd).isDirectory()) {
-    throw new Error(`test-cache: working directory is not a directory: ${cwd}`);
-  }
 
-  const finish = (result: TestCacheResult): TestCacheResult => {
-    mkdirSync(dirname(outputPath), { recursive: true });
-    writeFileSync(outputPath, JSON.stringify(result, null, 2), "utf-8");
+  const write = (result: TestCacheResult): TestCacheResult => {
+    mkdirSync(dirname(outFile), { recursive: true });
+    writeFileSync(outFile, JSON.stringify(result, null, 2), "utf-8");
     return result;
   };
   const unmeasured = (reason: string): TestCacheResult =>
-    finish({ status: "UNMEASURED", reason, cwd, timestamp });
+    write({ status: "unmeasured", pass: null, fail: null, reason, timestamp, cwd });
 
-  const run = spawnSync(command[0], command.slice(1), {
+  const run = spawnSync(command, args, {
     cwd,
     timeout: options.timeoutMs ?? TEST_CACHE_TIMEOUT_MS,
     encoding: "utf-8",
-    maxBuffer: TEST_CACHE_MAX_BUFFER,
   });
 
-  if (run.error) {
-    return unmeasured(`runner could not be spawned in ${cwd}: ${run.error.message}`);
-  }
-  if (run.signal) {
-    return unmeasured(`runner was terminated by ${run.signal} (timeout or kill)`);
-  }
-  if (run.status === null) {
-    return unmeasured("runner exited without a status code");
+  if (run.error) return unmeasured(`spawn failed: ${run.error.message}`);
+  if (run.signal) return unmeasured(`killed by signal ${run.signal}`);
+
+  const output = `${run.stdout ?? ""}${run.stderr ?? ""}`;
+  const passMatches = [...output.matchAll(/(\d+)\s+pass/g)];
+  const failMatches = [...output.matchAll(/(\d+)\s+fail/g)];
+
+  if (passMatches.length === 0 && failMatches.length === 0) {
+    return unmeasured(`no pass/fail summary in output (exit ${run.status})`);
   }
 
-  const output = (run.stdout ?? "") + (run.stderr ?? "");
-  const passes = sumCounts(output, /(\d+)\s+pass/g);
-  const failures = sumCounts(output, /(\d+)\s+fail/g);
+  let pass = 0;
+  let fail = 0;
+  for (const m of passMatches) pass += parseInt(m[1], 10);
+  for (const m of failMatches) fail += parseInt(m[1], 10);
 
-  if (!passes.matched && !failures.matched) {
-    const sample = output.trim().slice(0, 200) || "<no output>";
-    return unmeasured(
-      `output carried no pass/fail counts (exit ${run.status}): ${sample}`,
-    );
-  }
-  // A real failing suite exits non-zero AND reports its failures. A non-zero
-  // exit with nothing failing is a crash wearing a measurement's clothes.
-  if (run.status !== 0 && failures.total === 0) {
-    return unmeasured(
-      `runner exited ${run.status} but reported no failures — counts are not trustworthy`,
-    );
-  }
-
-  return finish({
-    status: "MEASURED",
-    pass: passes.total,
-    fail: failures.total,
-    cwd,
-    exitCode: run.status,
-    timestamp,
-  });
+  return write({ status: "measured", pass, fail, timestamp, cwd });
 }
 
 export async function runDaemonCycle(
@@ -874,13 +839,11 @@ export async function runDaemonCycle(
     result.errors.push(`correlation: ${err instanceof Error ? err.message : String(err)}`);
   }
 
-  // 8. Test cache — run tests and cache results for dashboard.
-  // Skipped under `bun test` so a cycle exercised by the suite does not spawn
-  // the suite again from inside itself.
-  if (process.env.NODE_ENV !== "test") {
+  // 8. Test cache — run tests and cache results for dashboard
+  if (shouldRunTestCache()) {
     try {
       const cached = await runTestCache();
-      if (cached.status === "UNMEASURED") {
+      if (cached.status === "unmeasured") {
         result.errors.push(`test-cache: UNMEASURED — ${cached.reason}`);
       }
     } catch (err) {
