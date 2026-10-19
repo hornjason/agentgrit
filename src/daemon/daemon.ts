@@ -53,6 +53,109 @@ export function isWeeklyDay(config: AgentGritConfig): boolean {
   return new Date().getDay() === targetDay;
 }
 
+/**
+ * A cached suite result.
+ *
+ * `unmeasured` is a first-class outcome, not a zero. The step this replaces
+ * ran `bun test` in a directory that did not exist, coalesced the resulting
+ * null output to `""`, matched no pass/fail markers, and wrote
+ * `{"pass":0,"fail":0}` — a number nobody could tell apart from a suite that
+ * genuinely ran and passed nothing. See
+ * `.claude/rules/checks-must-be-able-to-fail.md`.
+ */
+export interface TestCacheResult {
+  status: "measured" | "unmeasured";
+  /** Null whenever the run could not be measured — never a stand-in zero. */
+  pass: number | null;
+  fail: number | null;
+  /** Why the run could not be measured. Present only when unmeasured. */
+  reason?: string;
+  timestamp: string;
+  cwd: string;
+}
+
+export interface TestCacheOptions {
+  /** Repo to run the suite in. Defaults to the checkout this code came from. */
+  cwd?: string;
+  /** Where to cache the result. Defaults to `state/test-results.json`. */
+  outFile?: string;
+  /** Command + args to run. Defaults to `bun test test/`. */
+  command?: string[];
+  timeoutMs?: number;
+}
+
+const TEST_CACHE_COMMAND = ["bun", "test", "test/"];
+const TEST_CACHE_TIMEOUT_MS = 600_000;
+
+/**
+ * Whether the daemon cycle should shell out to the suite.
+ *
+ * The step runs `bun test`, so doing it from inside a test run would re-enter
+ * the suite that is already running. `AGENTGRIT_TEST_CACHE=force` overrides,
+ * `off` disables it outright.
+ */
+export function shouldRunTestCache(env: Record<string, string | undefined> = process.env): boolean {
+  if (env.AGENTGRIT_TEST_CACHE === "force") return true;
+  if (env.AGENTGRIT_TEST_CACHE === "off") return false;
+  return env.NODE_ENV !== "test";
+}
+
+/**
+ * Run the suite and cache the counts for the dashboard.
+ *
+ * Fails loud in both directions: a working directory that does not exist
+ * throws before anything is written (a stale cached number is more honest
+ * than a fresh fabricated one), and a run that happens but cannot be parsed
+ * is cached as `unmeasured` with the reason attached.
+ */
+export async function runTestCache(options: TestCacheOptions = {}): Promise<TestCacheResult> {
+  const { spawnSync } = await import("child_process");
+  const { existsSync, mkdirSync, statSync, writeFileSync } = await import("fs");
+  const { dirname } = await import("path");
+  const { agentgritRepoRoot, statePath } = await import("../adapters/paths");
+
+  const cwd = options.cwd ?? agentgritRepoRoot();
+  const outFile = options.outFile ?? statePath("test-results.json");
+  const [command, ...args] = options.command ?? TEST_CACHE_COMMAND;
+  const timestamp = new Date().toISOString();
+
+  if (!existsSync(cwd) || !statSync(cwd).isDirectory()) {
+    throw new Error(`test-cache: working directory does not exist: ${cwd}`);
+  }
+
+  const write = (result: TestCacheResult): TestCacheResult => {
+    mkdirSync(dirname(outFile), { recursive: true });
+    writeFileSync(outFile, JSON.stringify(result, null, 2), "utf-8");
+    return result;
+  };
+  const unmeasured = (reason: string): TestCacheResult =>
+    write({ status: "unmeasured", pass: null, fail: null, reason, timestamp, cwd });
+
+  const run = spawnSync(command, args, {
+    cwd,
+    timeout: options.timeoutMs ?? TEST_CACHE_TIMEOUT_MS,
+    encoding: "utf-8",
+  });
+
+  if (run.error) return unmeasured(`spawn failed: ${run.error.message}`);
+  if (run.signal) return unmeasured(`killed by signal ${run.signal}`);
+
+  const output = `${run.stdout ?? ""}${run.stderr ?? ""}`;
+  const passMatches = [...output.matchAll(/(\d+)\s+pass/g)];
+  const failMatches = [...output.matchAll(/(\d+)\s+fail/g)];
+
+  if (passMatches.length === 0 && failMatches.length === 0) {
+    return unmeasured(`no pass/fail summary in output (exit ${run.status})`);
+  }
+
+  let pass = 0;
+  let fail = 0;
+  for (const m of passMatches) pass += parseInt(m[1], 10);
+  for (const m of failMatches) fail += parseInt(m[1], 10);
+
+  return write({ status: "measured", pass, fail, timestamp, cwd });
+}
+
 export async function runDaemonCycle(
   config: AgentGritConfig,
 ): Promise<CycleResult> {
@@ -737,28 +840,15 @@ export async function runDaemonCycle(
   }
 
   // 8. Test cache — run tests and cache results for dashboard
-  try {
-    const { spawnSync } = await import("child_process");
-    const { writeFileSync } = await import("fs");
-    const { join } = await import("path");
-    const { stateDir: getState } = await import("../adapters/paths");
-    const agRoot = join(process.env.HOME ?? "", "agentgrit");
-    const testResult = spawnSync("bun", ["test", "test/"], {
-      cwd: agRoot,
-      timeout: 600_000,
-      encoding: "utf-8",
-    });
-    const output = (testResult.stdout ?? "") + (testResult.stderr ?? "");
-    let pass = 0, fail = 0;
-    for (const m of output.matchAll(/(\d+)\s+pass/g)) pass += parseInt(m[1], 10);
-    for (const m of output.matchAll(/(\d+)\s+fail/g)) fail += parseInt(m[1], 10);
-    writeFileSync(
-      join(getState(), "test-results.json"),
-      JSON.stringify({ pass, fail, timestamp: new Date().toISOString() }, null, 2),
-      "utf-8",
-    );
-  } catch (err) {
-    result.errors.push(`test-cache: ${err instanceof Error ? err.message : String(err)}`);
+  if (shouldRunTestCache()) {
+    try {
+      const cached = await runTestCache();
+      if (cached.status === "unmeasured") {
+        result.errors.push(`test-cache: UNMEASURED — ${cached.reason}`);
+      }
+    } catch (err) {
+      result.errors.push(`test-cache: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   // Dashboard export — write comprehensive JSON for control plane

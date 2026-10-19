@@ -1,10 +1,12 @@
 import { existsSync, readFileSync, readdirSync } from "fs";
 import { homedir } from "os";
 import { basename, dirname, join, resolve } from "path";
+import { fileURLToPath } from "url";
 import type { AgentGritConfig, AgentGritPaths } from "./types";
 
 const ENV_KEY = "AGENTGRIT_DIR";
 const HOST_ENV_KEY = "AGENTGRIT_HOST_DIR";
+const REPO_ROOT_ENV_KEY = "AGENTGRIT_REPO_ROOT";
 
 export function expandPath(path: string): string {
   const home = homedir();
@@ -22,6 +24,31 @@ export function getBaseDir(): string {
 
 export function signalsDir(): string {
   return join(getBaseDir(), "signals");
+}
+
+/** Directory holding this module, for both Bun and plain-ESM loaders. */
+function moduleDir(): string {
+  const metaDir = (import.meta as unknown as { dir?: string }).dir;
+  if (metaDir) return metaDir;
+  return dirname(fileURLToPath(import.meta.url));
+}
+
+/**
+ * The AgentGrit checkout the running code was loaded from.
+ *
+ * Derived from this module's own location (`<root>/src/adapters/paths.ts`), so
+ * it is right in a clone, a git worktree, a relocated install and CI alike.
+ * The thing it replaces — `join(process.env.HOME, "agentgrit")` — was right
+ * only on a machine that happened to keep the repo at `~/agentgrit`, and wrong
+ * silently everywhere else.
+ *
+ * Set AGENTGRIT_REPO_ROOT when the loaded code is deliberately not inside the
+ * checkout you mean (a bundled `dist/`, for example).
+ */
+export function agentgritRepoRoot(): string {
+  const env = process.env[REPO_ROOT_ENV_KEY];
+  if (env) return resolve(expandPath(env));
+  return resolve(moduleDir(), "..", "..");
 }
 
 export function loadConfig(): AgentGritConfig {
