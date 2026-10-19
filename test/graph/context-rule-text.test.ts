@@ -1,8 +1,9 @@
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
 import { existsSync, rmSync, mkdirSync, writeFileSync } from "fs";
 import { join } from "path";
-import { getContextRules, resetDetectPatterns } from "../../src/graph/context";
+import { getContextRules, resetDetectPatterns, retrieveByEmbeddingSeed } from "../../src/graph/context";
 import { buildIndex } from "../../src/graph/bm25";
+import { countResolvableRuleIds, resolveRuleText } from "../../src/graph/rule-text";
 import type { Graph } from "../../src/graph/types";
 import type { GraphNode } from "../../src/adapters/types";
 
@@ -176,5 +177,103 @@ describe("getContextRules rule body text", () => {
     expect(hit).toBeDefined();
     expect(hit!.text).toBe("A smoke test is not acceptance evidence");
     expect(hit!.tags).toEqual(["testing"]);
+  });
+});
+
+describe("retrieveByEmbeddingSeed rule body text", () => {
+  /**
+   * The embedding retrieval path is a second producer of context rules and it
+   * carried the same fail-open as `getContextRules`: a node whose description
+   * and name are both empty fell through to the id as body text. It guards
+   * `if (!node) continue`, so only an *empty* node reaches the substitution —
+   * which is exactly what this fixture builds.
+   */
+  test("a node with no description and no name is omitted, not emitted as its own id", () => {
+    const blank = makeNode("feedback_blank_node", ["testing"], "");
+    blank.name = "";
+    const described = makeNode("feedback_described_node", ["testing"], "Describe the rule properly");
+    const graph = makeGraph([blank, described]);
+
+    const file = join(TMP_DIR, "unrelated.md");
+    writeFileSync(file, "smoke test acceptance evidence ship run", "utf-8");
+    const index = buildIndex([file]);
+
+    // Seed BM25 hits "unrelated", whose vector neighbours are the two nodes.
+    const vectorCache = new Map<string, number[]>([
+      ["unrelated", [1, 0, 0]],
+      ["feedback_blank_node", [1, 0, 0]],
+      ["feedback_described_node", [0.9, 0.1, 0]],
+    ]);
+
+    const rules = retrieveByEmbeddingSeed(
+      "smoke test acceptance evidence ship run",
+      graph,
+      index,
+      vectorCache,
+      10,
+    );
+
+    expect(rules.map(r => r.id)).toContain("feedback_described_node");
+    expect(rules.map(r => r.id)).not.toContain("feedback_blank_node");
+    expect(rules.filter(r => r.text.trim() === r.id)).toEqual([]);
+  });
+});
+
+describe("resolveRuleText and the directories it is allowed to read", () => {
+  test("a candidate id that climbs out of the memory dir resolves to nothing", () => {
+    // memoryDir/rulesDir sit under TMP_DIR; the decoy sits beside them.
+    mkdirSync(join(TMP_DIR, "memory"), { recursive: true });
+    mkdirSync(join(TMP_DIR, "rules"), { recursive: true });
+    writeFileSync(
+      join(TMP_DIR, "decoy-outside.md"),
+      `---\ndescription: Body text from outside the memory dir\n---\nSecret.`,
+      "utf-8",
+    );
+
+    // Pre-fix `join(dir, `${id}.md`)` resolved this to TMP_DIR/decoy-outside.md
+    // and returned its description.
+    expect(resolveRuleText("../decoy-outside", makeGraph([]))).toBeNull();
+    expect(resolveRuleText("../../etc/passwd", makeGraph([]))).toBeNull();
+  });
+
+  test("an indexed corpus does not re-open the traversal", () => {
+    mkdirSync(join(TMP_DIR, "memory"), { recursive: true });
+    const decoy = join(TMP_DIR, "decoy-indexed.md");
+    writeFileSync(decoy, `---\ndescription: Indexed decoy body\n---\nSecret.`, "utf-8");
+    const index = buildIndex([decoy]);
+    // The index keys the doc by its basename, so a traversal id never matches
+    // it — the only way in was the memoryDir join, which the guard closes.
+    expect(index.docs.map(d => d.id)).toEqual(["decoy-indexed"]);
+    expect(resolveRuleText("../decoy-indexed", makeGraph([]), index)).toBeNull();
+    // The safe spelling still resolves through the index, so the guard has
+    // not simply disabled document resolution.
+    expect(resolveRuleText("decoy-indexed", makeGraph([]), index)).toBe("Indexed decoy body");
+  });
+});
+
+describe("countResolvableRuleIds", () => {
+  test("counts only the ids that resolve to usable body text", () => {
+    const { graph, index } = fixture();
+    // Written so the traversal id below has something real to reach — without
+    // it that assertion passes whether or not the guard exists.
+    mkdirSync(join(TMP_DIR, "memory"), { recursive: true });
+    writeFileSync(join(TMP_DIR, "decoy-outside.md"), `---\ndescription: Outside\n---\nSecret.`, "utf-8");
+
+    const ids = [
+      "feedback_every_issue_goes_through_ship", // graph node description
+      "feedback_every_issue_through_ship", // document frontmatter only
+      "feedback_quinn_no_config_wipe", // document body only
+      "feedback_never_written_anywhere", // nothing to resolve
+      "../decoy-outside", // must not be resolved by reading out of the dir
+    ];
+
+    const coverage = countResolvableRuleIds(ids, graph, index);
+
+    expect(coverage.total).toBe(5);
+    expect(coverage.resolved).toBe(3);
+    expect(coverage.unresolved.sort()).toEqual([
+      "../decoy-outside",
+      "feedback_never_written_anywhere",
+    ]);
   });
 });

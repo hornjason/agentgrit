@@ -214,9 +214,14 @@ export function retrieveByEmbeddingSeed(
     const t = node.type;
     if (t && !ALLOWED_TYPES.has(t)) continue;
 
+    // Same rule as the keyword path: no body text means omit the candidate.
+    // Substituting the id here produced `- **some_rule:** some_rule`.
+    const text = resolveRuleText(entry.id, graph, index);
+    if (!text) continue;
+
     rules.push({
       id: entry.id,
-      text: sanitizeRuleText(node.description || node.name || entry.id),
+      text: sanitizeRuleText(text),
       tier: Tier.Graph,
       tags: node.domains || [],
       created: node.last_updated || new Date().toISOString(),

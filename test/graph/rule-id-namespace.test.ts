@@ -6,6 +6,7 @@ import {
   ruleIdFromFilename,
   ruleFileName,
   ruleIdsMatch,
+  isSafeRuleId,
 } from "../../src/graph/rule-id";
 import { buildGraph, resetClassifyPatterns } from "../../src/graph/builder";
 import { buildIndex } from "../../src/graph/bm25";
@@ -101,6 +102,34 @@ describe("canonicalRuleId", () => {
     expect(ruleIdFromFilename("/a/b/feedback_server_restart.md")).toBe("feedback_server_restart");
     expect(ruleFileName("feedback_server_restart")).toBe("feedback_server_restart.md");
     expect(ruleIdFromFilename(ruleFileName("some-rule"))).toBe("some-rule");
+  });
+});
+
+describe("rule ids that climb out of their directory", () => {
+  test("ruleFileName refuses an id carrying a path separator or a parent segment", () => {
+    expect(ruleFileName("feedback_ok")).toBe("feedback_ok.md");
+    expect(() => ruleFileName("../escaped-rule")).toThrow(/rule id/i);
+    expect(() => ruleFileName("nested/rule")).toThrow(/rule id/i);
+    expect(() => ruleFileName("..")).toThrow(/rule id/i);
+    expect(() => ruleFileName("")).toThrow(/rule id/i);
+  });
+
+  test("isSafeRuleId accepts the spellings the registry actually holds", () => {
+    expect(isSafeRuleId("feedback_every_issue_goes_through_ship")).toBe(true);
+    expect(isSafeRuleId("feedback_smoke-test-insufficient")).toBe(true);
+    expect(isSafeRuleId("Brief and dashboard must render consistently (2026-06-11)")).toBe(true);
+    expect(isSafeRuleId("../escaped-rule")).toBe(false);
+    expect(isSafeRuleId("a/b")).toBe(false);
+    expect(isSafeRuleId("a\\b")).toBe(false);
+    expect(isSafeRuleId("a\0b")).toBe(false);
+  });
+
+  test("writeRuleFile does not write outside rulesDir", () => {
+    // Pre-fix `join(rulesDir, `${rule.id}.md`)` resolved this to TMP_DIR —
+    // one level above RULES_DIR — and wrote there without complaint.
+    const escaped = join(TMP_DIR, "escaped-rule.md");
+    expect(() => writeRuleFile(makeRule("../escaped-rule", "Escaped"), RULES_DIR)).toThrow(/rule id/i);
+    expect(existsSync(escaped)).toBe(false);
   });
 });
 
